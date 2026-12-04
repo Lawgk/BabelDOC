@@ -271,6 +271,36 @@ fn font_edge_identity(edge: &Edge) -> usize {
         Edge::ImmutableDocument(node) => std::sync::Arc::as_ptr(node) as usize,
     }
 }
+/// What a Form leaves visible: its BBox (already in page space as `page_bbox`)
+/// clips everything it paints, on top of any enclosing Form's clip. A missing or
+/// degenerate BBox clips nothing here, so a malformed Form keeps its text.
+fn form_visible(outer: Option<[f64; 4]>, bbox: [f64; 4], page_bbox: [f64; 4]) -> Option<[f64; 4]> {
+    let usable = bbox.iter().chain(&page_bbox).all(|v| v.is_finite())
+        && (bbox[2] - bbox[0]).abs() > 0.
+        && (bbox[3] - bbox[1]).abs() > 0.;
+    if !usable {
+        return outer;
+    }
+    Some(match outer {
+        Some(o) => [
+            o[0].max(page_bbox[0]),
+            o[1].max(page_bbox[1]),
+            o[2].min(page_bbox[2]),
+            o[3].min(page_bbox[3]),
+        ],
+        None => page_bbox,
+    })
+}
+/// Whether a glyph box is drawn: its centre must fall inside `visible`, so a
+/// glyph that is mostly clipped away is treated as hidden.
+pub(crate) fn glyph_visible(visible: Option<[f64; 4]>, glyph: [f64; 4]) -> bool {
+    const EPS: f64 = 1e-3;
+    visible.is_none_or(|v| {
+        let x = (glyph[0] + glyph[2]) * 0.5;
+        let y = (glyph[1] + glyph[3]) * 0.5;
+        x >= v[0] - EPS && x <= v[2] + EPS && y >= v[1] - EPS && y <= v[3] + EPS
+    })
+}
 pub fn bounds(points: impl Iterator<Item = [f64; 2]>) -> [f64; 4] {
     let mut b = [
         f64::INFINITY,
@@ -572,6 +602,8 @@ struct State {
     line: [f64; 2],
     in_text: bool,
     text_clip: Option<std::sync::Arc<TextClip>>,
+    // Page-space bounds of the enclosing Forms' BBoxes; nothing outside is painted.
+    visible: Option<[f64; 4]>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -589,6 +621,7 @@ impl Default for State {
             line: [0.; 2],
             in_text: false,
             text_clip: None,
+            visible: None,
         }
     }
 }
@@ -1420,6 +1453,7 @@ impl Parser {
                                     child_fonts,
                                     State {
                                         ctm: combined,
+                                        visible: form_visible(state.visible, bbox, b),
                                         ..Default::default()
                                     },
                                     child_id,

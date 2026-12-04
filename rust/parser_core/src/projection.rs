@@ -808,6 +808,9 @@ impl Parser {
                                 || st.mode != 3)
                                 && ((-0.1..=0.1).contains(&rotation)
                                     || (89.9..=90.1).contains(&rotation))
+                                // A Form's BBox hides what lies outside it; publishers
+                                // (MDPI) place whole manuscript pages as figures this way.
+                                && super::glyph_visible(st.visible, bbox)
                             {
                                 buffer.push(Buffered::Char {
                                     bbox,

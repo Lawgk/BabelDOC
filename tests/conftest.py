@@ -8,12 +8,17 @@ HELVETICA = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /Win
 
 
 def build_pdf(
-    content: bytes, font: bytes = HELVETICA, extra_fonts=None, resources: bytes = b""
+    content: bytes,
+    font: bytes = HELVETICA,
+    extra_fonts=None,
+    resources: bytes = b"",
+    extra_objects=(),
 ) -> bytes:
     """One US-Letter page drawing `content`, with `font` (Helvetica) as /F1.
 
     `extra_fonts` maps further resource names (b"F2") to font dictionaries;
     `resources` is appended to the page's resource dictionary as is.
+    `extra_objects` are numbered after the fonts, from 6 when there are none.
     """
     extra_fonts = extra_fonts or {}
     names = b"".join(
@@ -27,6 +32,7 @@ def build_pdf(
         font,
         b"<< /Length %d >>\nstream\n" % len(content) + content + b"\nendstream",
         *extra_fonts.values(),
+        *extra_objects,
     ]
     out = bytearray(b"%PDF-1.7\n")
     offsets = []
@@ -50,9 +56,9 @@ def page_words(tmp_path):
     from babeldoc import _rust_il
     from babeldoc.rust_parser_service import parse_pdf_to_il
 
-    def run(content: bytes, words) -> dict[str, tuple[float, float]]:
+    def run(content: bytes, words, **pdf) -> dict[str, tuple[float, float]]:
         path = tmp_path / "doc.pdf"
-        path.write_bytes(build_pdf(content))
+        path.write_bytes(build_pdf(content, **pdf))
         # Rust log records reach Python logging only inside a logging run,
         # which do_translate holds for the whole translation.
         _rust_il.acquire_logging_run()
