@@ -639,6 +639,7 @@ struct Parser {
     scope_path: Vec<String>,
     valid_text: Vec<Vec<String>>,
     ocr_tracker: ocr_signals::PageOcrTracker,
+    warned_text_outside_text_object: bool,
 }
 pub struct Parsed {
     pub document: ir::ParserIrDocument,
@@ -786,6 +787,7 @@ fn parse_loaded_with_diagnostics(
         scope_path: vec![],
         valid_text: vec![],
         ocr_tracker: ocr_signals::PageOcrTracker::default(),
+        warned_text_outside_text_object: false,
     };
     let result = p.run(observer);
     #[cfg(test)]
@@ -1417,11 +1419,18 @@ impl Parser {
                     state.line = [0.; 2]
                 }
                 "Tj" | "TJ" | "'" | "\"" => {
-                    if !state.in_text {
-                        return Err(Error::new(
-                            "ValueError",
-                            format!("{op} used outside a text object."),
-                        ));
+                    // The spec forbids text-showing outside BT/ET, but real files do it
+                    // (IOPscience cover pages leave the journal line and URL after the
+                    // closing ET, positioned by a bare Tm) and every viewer draws it.
+                    // Show it as an implicit text object: the current text and line
+                    // matrices stay, so a stray Tm still positions it and consecutive
+                    // stray runs still advance; a real BT afterwards resets as usual.
+                    if !state.in_text && !self.warned_text_outside_text_object {
+                        self.warned_text_outside_text_object = true;
+                        log::warn!(
+                            target: "babeldoc.parser",
+                            "{op} used outside a text object; treating it as an implicit BT/ET"
+                        );
                     }
                     if op == "'" || op == "\"" {
                         if op == "\"" {
