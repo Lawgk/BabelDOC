@@ -272,7 +272,9 @@ pub fn typesetting(
     monitor: Py<PyAny>,
     cancellation: &CancelFlag,
 ) -> PyResult<TypesettingIrDocument> {
-    let total = document.pages().len() as u64;
+    // The stage reports every page twice, once measuring and once rendering it;
+    // the reporter ignores the total the stage passes along with each report.
+    let total = 2 * document.pages().len() as u64;
     let stage = build_typesetting_stage(config, mapper)?;
     run_typesetting_stage(total, monitor, |reporter| {
         let mut context = StageContext::new(cancellation, reporter);
@@ -287,7 +289,9 @@ pub fn typesetting_from_translation(
     monitor: Py<PyAny>,
     cancellation: &CancelFlag,
 ) -> PyResult<TypesettingIrDocument> {
-    let total = document.pages().len() as u64;
+    // The stage reports every page twice, once measuring and once rendering it;
+    // the reporter ignores the total the stage passes along with each report.
+    let total = 2 * document.pages().len() as u64;
     let stage = build_typesetting_stage(config, mapper)?;
     run_typesetting_stage(total, monitor, |reporter| {
         let mut context = StageContext::new(cancellation, reporter);
@@ -302,7 +306,9 @@ pub fn typesetting_from_styles_and_formulas(
     monitor: Py<PyAny>,
     cancellation: &CancelFlag,
 ) -> PyResult<TypesettingIrDocument> {
-    let total = document.pages().len() as u64;
+    // The stage reports every page twice, once measuring and once rendering it;
+    // the reporter ignores the total the stage passes along with each report.
+    let total = 2 * document.pages().len() as u64;
     let stage = build_typesetting_stage(config, mapper)?;
     run_typesetting_stage(total, monitor, |reporter| {
         let mut context = StageContext::new(cancellation, reporter);
