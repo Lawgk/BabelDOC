@@ -1585,7 +1585,12 @@ impl Typesetting {
                 .map(|c| TypesettingParagraphContent::RenderedCharacter { value: c })
                 .collect::<Vec<_>>();
             if is_background_ocr {
-                let mut sub = 1i64;
+                // The writer sorts these glyphs by sub across the whole page,
+                // and viewers copy and search text in that order. Starting
+                // each paragraph's run at its index keeps its glyphs together
+                // instead of interleaving every paragraph's first glyph, then
+                // every second.
+                let mut sub = ((index as i64) << 32) + 1;
                 for comp in &mut comps {
                     if let TypesettingParagraphContent::RenderedCharacter { value } = comp {
                         let old_style = page.styles().get(*value.style()).clone();
