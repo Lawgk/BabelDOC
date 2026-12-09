@@ -921,17 +921,13 @@ impl Parser {
         }
         observer.start(views.len())?;
         let mut pages = Vec::new();
-        for (n, id, raw, rotate, resources, data) in views {
+        for (n, id, raw, _rotate, resources, data) in views {
             observer.page_start()?;
-            let crop = if !self
-                .config
-                .visual_roundtrip_mode
-                && [90, 270].contains(&rotate.rem_euclid(360))
-            {
-                [raw[1], raw[2], raw[3], raw[0]]
-            } else {
-                raw
-            };
+            // No swap for /Rotate 90/270: the IL keeps content in unrotated
+            // user space, and the writer subtracts this box's origin as the
+            // page offset. Swapping made that origin (y0, x1), which pushed
+            // the whole page off by its width and left it blank.
+            let crop = raw;
             self.page_number = ir::PageNumber(n as u32);
             self.page_object_id = ir::PageObjectId(id.0);
             self.cropbox = to_bbox(crop);
