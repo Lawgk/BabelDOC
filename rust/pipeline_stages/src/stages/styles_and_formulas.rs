@@ -72,6 +72,12 @@ fn classify_characters_in_composition(
     let mut is_formula_tags = Vec::with_capacity(characters.len());
     let mut corner_mark_flags = Vec::with_capacity(characters.len());
     let mut char_reasons = Vec::with_capacity(characters.len());
+    let accent_bases = lh::floating_accent_bases(
+        &characters
+            .iter()
+            .map(|character| lh::AccentGlyph::of(character, styles))
+            .collect::<Vec<_>>(),
+    );
 
     for (index, character) in characters.iter().enumerate() {
         let is_start_of_segment = index == 0
@@ -162,7 +168,8 @@ fn classify_characters_in_composition(
                 && current_size < next_size * 0.79
                 && !in_corner_mark_state);
         is_formula |= is_corner_mark;
-        if character.char_unicode_cow().as_deref() == Some(" ") {
+        if character.char_unicode_cow().as_deref() == Some(" ") || accent_bases.contains_key(&index)
+        {
             is_formula = in_formula_state;
         }
         if is_formula != in_formula_state {
@@ -190,6 +197,13 @@ fn classify_characters_in_composition(
         is_formula_tags.push(is_formula);
         corner_mark_flags.push(is_corner_mark);
         char_reasons.push(reasons);
+    }
+    // A floating accent follows the letter it is struck over instead of
+    // becoming a formula of its own.
+    for (&accent, &base) in &accent_bases {
+        is_formula_tags[accent] = is_formula_tags[base];
+        corner_mark_flags[accent] = corner_mark_flags[base];
+        char_reasons[accent] = char_reasons[base].clone();
     }
 
     Ok((

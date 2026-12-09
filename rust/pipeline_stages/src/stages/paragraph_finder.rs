@@ -13,7 +13,7 @@ use babeldoc_ir::{
     ParagraphFinderCharacter, ParagraphFinderCharacterPayload, ParagraphFinderDebugRectangle,
     ParagraphFinderIrDocument, ParagraphFinderIrPage, ParagraphFinderLayoutRegion,
     ParagraphFinderLine, ParagraphFinderParagraph, ParagraphFinderParagraphContent, ParagraphId,
-    ParagraphLayoutRole, ParagraphOrigin, RenderOrder, RenderScope, UnicodeDecodeStatus,
+    ParagraphLayoutRole, ParagraphOrigin, RenderOrder, RenderScope, StylePool, UnicodeDecodeStatus,
 };
 use log::{error, warn};
 use regex::Regex;
@@ -150,7 +150,9 @@ impl WorkingParagraph {
         out
     }
 
-    fn update(&mut self, unicode: bool) -> Result<(), StageError> {
+    /// Recomputes the paragraph's box and flags, and its text too when given
+    /// the page's style pool.
+    fn update(&mut self, unicode: Option<&StylePool>) -> Result<(), StageError> {
         if self.lines.is_empty() && self.direct_chars.is_empty() {
             return Ok(());
         }
@@ -163,14 +165,15 @@ impl WorkingParagraph {
                 );
                 return Ok(());
             }
-            let computed_unicode = if unicode {
-                let parts = cs
-                    .iter()
-                    .map(|c| UnicodePart::Character(*c))
-                    .collect::<Vec<_>>();
-                Some(lh::get_char_unicode_string(&parts)?)
-            } else {
-                None
+            let computed_unicode = match unicode {
+                Some(styles) => {
+                    let parts = cs
+                        .iter()
+                        .map(|c| UnicodePart::Character(*c))
+                        .collect::<Vec<_>>();
+                    Some(lh::get_char_unicode_string(&parts, styles)?)
+                }
+                None => None,
             };
             let boxes = cs
                 .iter()
@@ -271,7 +274,7 @@ impl WorkingParagraph {
             }
         }
         self.lines.append(&mut existing);
-        self.update(false)
+        self.update(None)
     }
 
     fn spacing(&mut self) -> Result<(), StageError> {
@@ -301,7 +304,7 @@ impl WorkingParagraph {
                 self.lines.push(ParagraphFinderLine::new(b, kept));
             }
         }
-        self.update(false)
+        self.update(None)
     }
 }
 
@@ -621,7 +624,7 @@ fn process_page(
     }
 
     for p in &mut paras {
-        p.update(false)?;
+        p.update(None)?;
     }
 
     // Retain Python font decoding / None-or-empty regex evaluation errors.
@@ -652,7 +655,7 @@ fn process_page(
     for p in &mut paras {
         add_spaces_to_lines(&mut p.lines)?;
         p.spacing()?;
-        p.update(false)?;
+        p.update(None)?;
     }
 
     let mut widths = vec![];
@@ -702,8 +705,8 @@ fn process_page(
                     first_line_indent: false,
                     render_order: None,
                 };
-                paras[i].update(false)?;
-                new_para.update(false)?;
+                paras[i].update(None)?;
+                new_para.update(None)?;
                 paras.insert(i + 1, new_para);
                 break;
             }
@@ -743,7 +746,7 @@ fn process_page(
             {
                 let mut tail = paras.remove(j);
                 paras[i].lines.append(&mut tail.lines);
-                paras[i].update(false)?;
+                paras[i].update(None)?;
             } else {
                 i += 1;
             }
@@ -751,7 +754,7 @@ fn process_page(
     }
 
     for p in &mut paras {
-        p.update(true)?;
+        p.update(Some(lp_page.styles()))?;
     }
 
     let final_skipped = skipped;

@@ -4,6 +4,7 @@
 //! candidate order matches 0.6.4 for the shared layout-helper queries.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use babeldoc_font_core::FontFace;
@@ -11,8 +12,9 @@ use babeldoc_ir::{
     BoundingBox, CharacterStyle, FormulaPool, GraphicOpPool, GraphicStatePool, LayoutId,
     LayoutParserLayoutRegion, ParagraphFinderCharacter, ParagraphFinderCharacterPayload,
     ParagraphFinderLayoutRegion, ParagraphFinderParagraph, ParagraphFinderParagraphContent,
-    StylesAndFormulasCharacter, StylesAndFormulasCharacterPayload, StylesAndFormulasLayoutRegion,
-    StylesAndFormulasParagraph, StylesAndFormulasParagraphContent, TranslationCharacter,
+    StyleId, StylePool, StylesAndFormulasCharacter, StylesAndFormulasCharacterPayload,
+    StylesAndFormulasLayoutRegion, StylesAndFormulasParagraph, StylesAndFormulasParagraphContent,
+    TranslationCharacter,
     TranslationCharacterPayload, TranslationParagraph, TranslationParagraphContent,
     UnicodeDecodeStatus, graphic_states_equivalent,
 };
@@ -133,6 +135,8 @@ pub trait CharacterLike {
     fn char_visual_bbox(&self) -> Option<BoundingBox>;
     fn char_unicode_cow(&self) -> Option<Cow<'_, str>>;
     fn is_synthetic_space(&self) -> bool;
+    /// The character's entry in its page's `StylePool`, if it has one.
+    fn char_style(&self) -> Option<StyleId>;
 }
 
 #[derive(Clone, Debug)]
@@ -155,6 +159,9 @@ impl CharacterLike for CharacterInput {
     }
     fn is_synthetic_space(&self) -> bool {
         self.is_synthetic_space
+    }
+    fn char_style(&self) -> Option<StyleId> {
+        None
     }
 }
 
@@ -182,6 +189,9 @@ impl CharacterLike for ParagraphFinderCharacter {
             ParagraphFinderCharacterPayload::SyntheticSpace { .. }
         )
     }
+    fn char_style(&self) -> Option<StyleId> {
+        Some(*self.style())
+    }
 }
 
 impl CharacterLike for StylesAndFormulasCharacter {
@@ -208,6 +218,9 @@ impl CharacterLike for StylesAndFormulasCharacter {
             StylesAndFormulasCharacterPayload::SyntheticSpace { .. }
         )
     }
+    fn char_style(&self) -> Option<StyleId> {
+        Some(*self.style())
+    }
 }
 
 impl CharacterLike for TranslationCharacter {
@@ -231,6 +244,9 @@ impl CharacterLike for TranslationCharacter {
             self.payload(),
             TranslationCharacterPayload::SyntheticSpace { .. }
         )
+    }
+    fn char_style(&self) -> Option<StyleId> {
+        Some(*self.style())
     }
 }
 
@@ -831,8 +847,117 @@ pub enum UnicodePart<'a, C: CharacterLike> {
     Text(&'a str),
 }
 
+/// Spacing accents and the combining marks they stand for. Some PDFs draw an
+/// accented letter as the bare letter plus a spacing accent struck over it:
+/// Advent 3B2 draws the accent after the letter, TeX's \accent before it.
+const FLOATING_ACCENTS: [(char, char); 13] = [
+    ('`', '\u{300}'),
+    ('´', '\u{301}'),
+    ('ˆ', '\u{302}'),
+    ('˜', '\u{303}'),
+    ('¯', '\u{304}'),
+    ('˘', '\u{306}'),
+    ('˙', '\u{307}'),
+    ('¨', '\u{308}'),
+    ('˚', '\u{30a}'),
+    ('˝', '\u{30b}'),
+    ('ˇ', '\u{30c}'),
+    ('¸', '\u{327}'),
+    ('˛', '\u{328}'),
+];
+
+fn single_char(text: &str) -> Option<char> {
+    let mut chars = text.chars();
+    let first = chars.next()?;
+    chars.next().is_none().then_some(first)
+}
+
+/// The combining mark for `text` if it is a single spacing accent.
+pub fn combining_accent(text: &str) -> Option<char> {
+    let ch = single_char(text)?;
+    FLOATING_ACCENTS
+        .iter()
+        .find_map(|&(accent, mark)| (accent == ch).then_some(mark))
+}
+
+/// What `floating_accent_bases` needs to know about a glyph.
+pub struct AccentGlyph<'a> {
+    pub text: Cow<'a, str>,
+    pub font_key: Option<&'a str>,
+    pub bbox: BoundingBox,
+}
+
+impl<'a> AccentGlyph<'a> {
+    /// `styles` is the pool of the page the character is on.
+    pub fn of<C: CharacterLike>(character: &'a C, styles: &'a StylePool) -> Option<Self> {
+        Some(Self {
+            text: character.char_unicode_cow()?,
+            font_key: character
+                .char_style()
+                .and_then(|style| styles.get(style).font_key.as_deref()),
+            bbox: character.char_bounding_box()?,
+        })
+    }
+}
+
+/// Floating accents struck over an adjacent letter, as {accent index: letter
+/// index}: same font, the accent's horizontal centre inside the letter's box,
+/// and the two overlapping vertically. The letter before is tried first.
+pub fn floating_accent_bases(glyphs: &[Option<AccentGlyph<'_>>]) -> BTreeMap<usize, usize> {
+    let mut bases = BTreeMap::new();
+    for (i, accent) in glyphs.iter().enumerate() {
+        let Some(accent) = accent
+            .as_ref()
+            .filter(|g| combining_accent(&g.text).is_some())
+        else {
+            continue;
+        };
+        let a = accent.bbox;
+        let center = (a.x + a.x2) / 2.0;
+        for j in [i.checked_sub(1), Some(i + 1)].into_iter().flatten() {
+            let Some(Some(base)) = glyphs.get(j) else {
+                continue;
+            };
+            let b = base.bbox;
+            let letter = single_char(&base.text)
+                .is_some_and(|ch| ch.is_alphabetic() && combining_accent(&base.text).is_none());
+            if letter
+                && base.font_key == accent.font_key
+                && b.x <= center
+                && center <= b.x2
+                && b.y < a.y2
+                && a.y < b.y2
+            {
+                bases.insert(i, j);
+                break;
+            }
+        }
+    }
+    bases
+}
+
+/// The combining marks each letter takes from the floating accents in
+/// `bases` (see `floating_accent_bases`), as {letter index: marks}.
+pub fn floating_accent_marks(
+    glyphs: &[Option<AccentGlyph<'_>>],
+    bases: &BTreeMap<usize, usize>,
+) -> BTreeMap<usize, String> {
+    let mut marks = BTreeMap::<usize, String>::new();
+    for (&accent, &base) in bases {
+        if let Some(mark) = glyphs[accent]
+            .as_ref()
+            .and_then(|g| combining_accent(&g.text))
+        {
+            marks.entry(base).or_default().push(mark);
+        }
+    }
+    marks
+}
+
+/// `styles` is the pool of the page the characters are on.
 pub fn get_char_unicode_string<C: CharacterLike>(
     parts: &[UnicodePart<'_, C>],
+    styles: &StylePool,
 ) -> Result<String, LayoutHelperError> {
     let mut distances = Vec::new();
     for pair in parts.windows(2) {
@@ -860,8 +985,25 @@ pub fn get_char_unicode_string<C: CharacterLike>(
         [one] => *one,
         many => many[1],
     };
+    // Floating accents struck over a letter fold into it as combining marks,
+    // which NFKC composes. After the gap statistics, so spaces elsewhere
+    // are judged as before.
+    let glyphs = parts
+        .iter()
+        .map(|part| match part {
+            UnicodePart::Character(character) => AccentGlyph::of(*character, styles),
+            UnicodePart::Text(_) => None,
+        })
+        .collect::<Vec<_>>();
+    let accent_bases = floating_accent_bases(&glyphs);
+    let marks = floating_accent_marks(&glyphs, &accent_bases);
+    let kept = parts
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !accent_bases.contains_key(index))
+        .collect::<Vec<_>>();
     let mut pieces = Vec::new();
-    for (index, part) in parts.iter().enumerate() {
+    for (position, &(index, part)) in kept.iter().enumerate() {
         let UnicodePart::Character(character) = part else {
             if let UnicodePart::Text(text) = part {
                 pieces.push((*text).to_owned());
@@ -870,11 +1012,14 @@ pub fn get_char_unicode_string<C: CharacterLike>(
         };
         let text = character.char_unicode_cow();
         let text_str = text.as_deref().unwrap_or_default();
-        pieces.push(collapse_nfkc_spaces(text_str));
+        match marks.get(&index) {
+            Some(mark) => pieces.push(collapse_nfkc_spaces(&format!("{text_str}{mark}"))),
+            None => pieces.push(collapse_nfkc_spaces(text_str)),
+        }
         if text_str == " " {
             continue;
         }
-        if let Some(UnicodePart::Character(next)) = parts.get(index + 1) {
+        if let Some((_, UnicodePart::Character(next))) = kept.get(position + 1) {
             let current_box = character
                 .char_bounding_box()
                 .ok_or(LayoutHelperError::MissingCoordinate("character.box"))?;
@@ -894,18 +1039,20 @@ pub fn get_char_unicode_string<C: CharacterLike>(
 
 pub fn get_paragraph_unicode(
     paragraph: &ParagraphFinderParagraph,
+    styles: &StylePool,
 ) -> Result<String, LayoutHelperError> {
     let mut parts = Vec::new();
     for composition in paragraph.content() {
         let ParagraphFinderParagraphContent::Line { value } = composition;
         parts.extend(value.characters().iter().map(UnicodePart::Character));
     }
-    get_char_unicode_string(&parts)
+    get_char_unicode_string(&parts, styles)
 }
 
 pub fn get_translation_paragraph_unicode(
     paragraph: &TranslationParagraph,
     formulas: &FormulaPool,
+    styles: &StylePool,
 ) -> Result<String, LayoutHelperError> {
     enum OwnedPart<'a> {
         Sf(&'a StylesAndFormulasCharacter),
@@ -941,6 +1088,13 @@ pub fn get_translation_paragraph_unicode(
                 Self::Text(_) => false,
             }
         }
+        fn char_style(&self) -> Option<StyleId> {
+            match self {
+                Self::Sf(c) => c.char_style(),
+                Self::Tr(c) => c.char_style(),
+                Self::Text(_) => None,
+            }
+        }
     }
     let mut storage = Vec::new();
     for comp in paragraph.content() {
@@ -965,7 +1119,7 @@ pub fn get_translation_paragraph_unicode(
             other => UnicodePart::Character(other),
         })
         .collect();
-    get_char_unicode_string(&parts)
+    get_char_unicode_string(&parts, styles)
 }
 
 pub fn get_paragraph_max_height(

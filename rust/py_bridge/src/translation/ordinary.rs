@@ -14,6 +14,9 @@ use babeldoc_ir::{
     TranslationStyledUnicodeText, UnicodeDecodeStatus, XobjId, graphic_states_equivalent,
     push_graphic_ops,
 };
+use babeldoc_pipeline_stages::shared::layout_helper::{
+    AccentGlyph, floating_accent_bases, floating_accent_marks,
+};
 use babeldoc_pipeline_stages::translation::ordinary::{
     self as stage, PlaceholderRegex, build_content_filter_hint_paragraph,
     build_passthrough_outcome, build_skipped_translation_outcome, build_translated_outcome,
@@ -28,6 +31,7 @@ use pyo3::{
     types::{PyDict, PyTuple},
 };
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     sync::{
         Arc,
@@ -170,8 +174,8 @@ fn sf_char_text(ch: &StylesAndFormulasCharacter) -> String {
     }
 }
 
-pub(crate) fn character_text(values: &[StylesAndFormulasCharacter]) -> String {
-    let parts = character_fragments(values);
+pub(crate) fn character_text(values: &[StylesAndFormulasCharacter], styles: &StylePool) -> String {
+    let parts = character_fragments(values, styles);
     compose_input_text(&parts)
 }
 
@@ -183,16 +187,20 @@ fn raw_character_text(characters: &[StylesAndFormulasCharacter]) -> String {
         .concat()
 }
 
-fn paragraph_unicode(paragraph: &StylesAndFormulasParagraph, formulas: &FormulaPool) -> String {
+fn paragraph_unicode(
+    paragraph: &StylesAndFormulasParagraph,
+    formulas: &FormulaPool,
+    styles: &StylePool,
+) -> String {
     let mut parts = Vec::new();
     for composition in paragraph.content() {
         match composition {
             StylesAndFormulasParagraphContent::StyledSourceText { value } => {
-                parts.extend(character_fragments(value.characters()));
+                parts.extend(character_fragments(value.characters(), styles));
             }
             StylesAndFormulasParagraphContent::Formula { id } => {
                 if let Some(formula) = formulas.try_get(*id) {
-                    parts.extend(character_fragments(&formula.characters));
+                    parts.extend(character_fragments(&formula.characters, styles));
                 }
             }
         }
@@ -365,7 +373,7 @@ pub(crate) fn build_input(
                     .filter(|ch| is_cid_placeholder(&sf_char_text(ch)))
                     .count();
                 let hint_source = cid_count as f64 <= formula.characters.len() as f64 * 0.8;
-                let source_chars = character_text(&formula.characters);
+                let source_chars = character_text(&formula.characters, page.styles());
                 let placeholder = stage::formula_placeholder(
                     regex,
                     &unicode,
@@ -461,11 +469,11 @@ pub(crate) fn build_input(
                     .map_err(access)?;
                     next_id = placeholder.id + 2;
                     parts.push(InputTextPart::Text(placeholder.left.clone()));
-                    parts.extend(character_fragments(value.characters()));
+                    parts.extend(character_fragments(value.characters(), page.styles()));
                     parts.push(InputTextPart::Text(placeholder.right.clone()));
                     placeholders.push(stage::InputPlaceholder::Rich(placeholder));
                 } else {
-                    parts.extend(character_fragments(value.characters()));
+                    parts.extend(character_fragments(value.characters(), page.styles()));
                 }
             }
         }
@@ -920,11 +928,16 @@ enum InputTextPart {
     Character {
         text: String,
         coords: Option<(f64, f64, f64, f64)>,
+        font_key: Option<String>,
     },
     Text(String),
 }
 
-fn character_fragments(characters: &[StylesAndFormulasCharacter]) -> Vec<InputTextPart> {
+/// `styles` is the pool of the page the characters are on.
+fn character_fragments(
+    characters: &[StylesAndFormulasCharacter],
+    styles: &StylePool,
+) -> Vec<InputTextPart> {
     characters
         .iter()
         .map(|character| {
@@ -932,6 +945,7 @@ fn character_fragments(characters: &[StylesAndFormulasCharacter]) -> Vec<InputTe
             InputTextPart::Character {
                 text: sf_char_text(character),
                 coords: Some((b.x, b.y, b.x2, b.y2)),
+                font_key: styles.get(*character.style()).font_key.clone(),
             }
         })
         .collect()
@@ -986,22 +1000,59 @@ fn compose_input_text(parts: &[InputTextPart]) -> String {
         [only] => *only,
         many => many[1],
     };
+    // Floating accents struck over a letter fold into it as combining marks,
+    // as in layout_helper::get_char_unicode_string.
+    let glyphs = parts
+        .iter()
+        .map(|part| match part {
+            InputTextPart::Character {
+                text,
+                coords: Some((x, y, x2, y2)),
+                font_key,
+            } => Some(AccentGlyph {
+                text: Cow::Borrowed(text.as_str()),
+                font_key: font_key.as_deref(),
+                bbox: BoundingBox {
+                    x: *x,
+                    y: *y,
+                    x2: *x2,
+                    y2: *y2,
+                },
+            }),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let accent_bases = floating_accent_bases(&glyphs);
+    let marks = floating_accent_marks(&glyphs, &accent_bases);
+    let kept = parts
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !accent_bases.contains_key(index))
+        .collect::<Vec<_>>();
     let mut output = String::new();
-    for (index, part) in parts.iter().enumerate() {
+    for (position, &(index, part)) in kept.iter().enumerate() {
         match part {
             InputTextPart::Text(text) => output.push_str(text),
-            InputTextPart::Character { text, coords } => {
-                output.push_str(&normalize_character_text(text));
+            InputTextPart::Character { text, coords, .. } => {
+                match marks.get(&index) {
+                    Some(mark) => {
+                        output.push_str(&normalize_character_text(&format!("{text}{mark}")))
+                    }
+                    None => output.push_str(&normalize_character_text(text)),
+                }
                 if text == " " {
                     continue;
                 }
                 if let (
                     Some((x, y, x2, y2)),
-                    Some(InputTextPart::Character {
-                        coords: Some((next_x, next_y, next_x2, next_y2)),
-                        ..
-                    }),
-                ) = (coords, parts.get(index + 1))
+                    Some((
+                        _,
+                        InputTextPart::Character {
+                            coords: Some((next_x, next_y, next_x2, next_y2)),
+                            ..
+                        },
+                    )),
+                ) = (coords, kept.get(position + 1))
                 {
                     let distance = next_x - x2;
                     let char_height = (y2 - y).max(next_y2 - next_y);
@@ -1119,7 +1170,7 @@ pub(crate) fn collect(
             count += 1;
             let unicode = paragraph.unicode().clone();
             let tracker_unicode = if unicode.is_some() {
-                paragraph_unicode(paragraph, page.formulas())
+                paragraph_unicode(paragraph, page.formulas(), page.styles())
             } else {
                 String::new()
             };
