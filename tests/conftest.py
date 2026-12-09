@@ -75,8 +75,8 @@ def page_glyphs(page: dict) -> list[dict]:
     """Every source glyph on an IR page, page stream and forms alike.
 
     Each item has `text` (the decoded text, "" if undecoded), `box`
-    (x, y, x2, y2 of the glyph's bounding box) and `glyph`, the raw
-    SourceGlyph payload.
+    (x, y, x2, y2 of the glyph's bounding box), `vertical` and `glyph`,
+    the raw SourceGlyph payload.
     """
     found = []
 
@@ -90,6 +90,7 @@ def page_glyphs(page: dict) -> list[dict]:
                     {
                         "text": decoded.get("text") or "",
                         "box": (box["x"], box["y"], box["x2"], box["y2"]),
+                        "vertical": bool(node.get("vertical")),
                         "glyph": glyph,
                     }
                 )
