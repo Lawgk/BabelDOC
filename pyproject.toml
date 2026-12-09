@@ -49,6 +49,7 @@ dependencies = [
 
 [project.optional-dependencies]
 directml = ["onnxruntime-directml>=1.16.1"]
+openvino = ["openvino>=2025.0"]
 
 [project.urls]
 Homepage = "https://github.com/funstory-ai/BabelDOC"
