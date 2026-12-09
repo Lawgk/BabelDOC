@@ -106,6 +106,9 @@ pub(crate) fn capture_ir<T: serde::Serialize>(
 #[pyclass(module = "babeldoc._rust_il")]
 pub struct PipelineSession {
     pub(crate) state: Option<PipelineSessionState>,
+    /// Pages the writer keeps, read from the parser IR by `prepare_part` for
+    /// `finish_part`.
+    pub(crate) prepared_keep_pages: Option<Vec<i64>>,
     pub(crate) page_count: usize,
     pub(crate) diagnostics: babeldoc_parser_core::ParserDiagnostics,
 }
@@ -118,6 +121,7 @@ impl PipelineSession {
     ) -> Self {
         Self {
             state: Some(PipelineSessionState::Parser(document)),
+            prepared_keep_pages: None,
             page_count,
             diagnostics,
         }
@@ -359,6 +363,7 @@ impl PipelineSession {
         Ok(counts)
     }
 
+    /// Run every stage of a part: `prepare_part`, then `finish_part`.
     #[pyo3(signature=(run_context, config, executors, stage_config_json, paths_json, writer_config_json, writer_assets_json, flag, monitor, capture_stages, capture_paths_json))]
     fn run_part(
         &mut self,
@@ -375,14 +380,174 @@ impl PipelineSession {
         capture_stages: bool,
         capture_paths_json: &str,
     ) -> PyResult<(Option<String>, Option<String>, Option<String>)> {
-        #[cfg(not(feature = "stage-capture"))]
+        let handles = RunHandles::new(py, &run_context);
+        drop(run_context);
+        self.prepare_stages(
+            py,
+            &handles,
+            config,
+            executors,
+            stage_config_json,
+            paths_json,
+            flag.clone(),
+            monitor.clone_ref(py),
+            capture_stages,
+            capture_paths_json,
+        )?;
+        self.finish_stages(
+            py,
+            &handles,
+            config,
+            executors,
+            stage_config_json,
+            paths_json,
+            writer_config_json,
+            writer_assets_json,
+            flag,
+            monitor,
+            capture_stages,
+            capture_paths_json,
+        )
+    }
+
+    /// The stages before translation: scanned-file check, layout, occluded
+    /// text, paragraphs, OCR classification, styles and formulas. They are
+    /// CPU-bound while translation mostly waits on the translator, so a split
+    /// document prepares its next part here while the current one is in
+    /// `finish_part`.
+    #[pyo3(signature=(run_context, config, executors, stage_config_json, paths_json, flag, monitor, capture_stages, capture_paths_json))]
+    fn prepare_part(
+        &mut self,
+        py: Python<'_>,
+        run_context: PyRef<'_, crate::run_context::DocumentRunContext>,
+        config: &Bound<'_, PyAny>,
+        executors: &Bound<'_, PyDict>,
+        stage_config_json: &str,
+        paths_json: &str,
+        flag: CancelFlag,
+        monitor: Py<PyAny>,
+        capture_stages: bool,
+        capture_paths_json: &str,
+    ) -> PyResult<()> {
+        let handles = RunHandles::new(py, &run_context);
+        drop(run_context);
+        self.prepare_stages(
+            py,
+            &handles,
+            config,
+            executors,
+            stage_config_json,
+            paths_json,
+            flag,
+            monitor,
+            capture_stages,
+            capture_paths_json,
+        )
+    }
+
+    /// Term extraction, translation, typesetting and PDF output for a part
+    /// whose `prepare_part` has run.
+    #[pyo3(signature=(run_context, config, executors, stage_config_json, paths_json, writer_config_json, writer_assets_json, flag, monitor, capture_stages, capture_paths_json))]
+    fn finish_part(
+        &mut self,
+        py: Python<'_>,
+        run_context: PyRef<'_, crate::run_context::DocumentRunContext>,
+        config: &Bound<'_, PyAny>,
+        executors: &Bound<'_, PyDict>,
+        stage_config_json: &str,
+        paths_json: &str,
+        writer_config_json: &str,
+        writer_assets_json: &str,
+        flag: CancelFlag,
+        monitor: Py<PyAny>,
+        capture_stages: bool,
+        capture_paths_json: &str,
+    ) -> PyResult<(Option<String>, Option<String>, Option<String>)> {
+        let handles = RunHandles::new(py, &run_context);
+        drop(run_context);
+        self.finish_stages(
+            py,
+            &handles,
+            config,
+            executors,
+            stage_config_json,
+            paths_json,
+            writer_config_json,
+            writer_assets_json,
+            flag,
+            monitor,
+            capture_stages,
+            capture_paths_json,
+        )
+    }
+}
+
+/// The run context's handles, cloned so no borrow of it is held while the
+/// stages call back into Python.
+struct RunHandles {
+    shared_context: Py<PyAny>,
+    font_mapper: Py<PyAny>,
+    dispatcher_a: Py<PyAny>,
+    dispatcher_b: Py<PyAny>,
+}
+
+impl RunHandles {
+    fn new(py: Python<'_>, context: &crate::run_context::DocumentRunContext) -> Self {
+        Self {
+            shared_context: context.shared_context.clone_ref(py),
+            font_mapper: context.font_mapper.clone_ref(py),
+            dispatcher_a: context.dispatcher_a.clone_ref(py),
+            dispatcher_b: context.dispatcher_b.clone_ref(py),
+        }
+    }
+}
+
+/// The stage-capture paths of a part, `Null` when nothing is captured.
+fn part_capture_paths(capture_stages: bool, capture_paths_json: &str) -> PyResult<serde_json::Value> {
+    #[cfg(not(feature = "stage-capture"))]
+    {
         if capture_stages {
             return Err(PyRuntimeError::new_err(
                 "stage capture was requested, but this Rust extension was built without the `stage-capture` Cargo feature",
             ));
         }
-        #[cfg(not(feature = "stage-capture"))]
         let _ = capture_paths_json;
+        Ok(serde_json::Value::Null)
+    }
+    #[cfg(feature = "stage-capture")]
+    {
+        if capture_stages {
+            serde_json::from_str(capture_paths_json)
+                .map_err(|error| PyValueError::new_err(error.to_string()))
+        } else {
+            Ok(serde_json::Value::Null)
+        }
+    }
+}
+
+fn part_ocr_workaround(config: &Bound<'_, PyAny>) -> PyResult<bool> {
+    Ok(crate::scan_detection::extract_ocr_mode(config)?
+        == babeldoc_pipeline_stages::stages::ocr_classification::OcrMode::On)
+}
+
+impl PipelineSession {
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_stages(
+        &mut self,
+        py: Python<'_>,
+        handles: &RunHandles,
+        config: &Bound<'_, PyAny>,
+        executors: &Bound<'_, PyDict>,
+        stage_config_json: &str,
+        paths_json: &str,
+        flag: CancelFlag,
+        monitor: Py<PyAny>,
+        capture_stages: bool,
+        capture_paths_json: &str,
+    ) -> PyResult<()> {
+        let capture_paths = part_capture_paths(capture_stages, capture_paths_json)?;
+        #[cfg(not(feature = "stage-capture"))]
+        let _ = &capture_paths;
         if !config.getattr("table_model")?.is_none() {
             return Err(PyValueError::new_err(
                 "table_model is not supported by the Rust production entry",
@@ -392,36 +557,26 @@ impl PipelineSession {
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
         let paths: serde_json::Value = serde_json::from_str(paths_json)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        #[cfg(feature = "stage-capture")]
-        let capture_paths: serde_json::Value = if capture_stages {
-            serde_json::from_str(capture_paths_json)
-                .map_err(|error| PyValueError::new_err(error.to_string()))?
-        } else {
-            serde_json::Value::Null
-        };
-        #[cfg(not(feature = "stage-capture"))]
-        let _ = capture_stages;
 
         let doc = match self.take_state()? {
             PipelineSessionState::Parser(doc) => doc,
             other => {
                 self.state = Some(other);
-                return Err(PyRuntimeError::new_err("run_part expects Parser IR"));
+                return Err(PyRuntimeError::new_err("prepare_part expects Parser IR"));
             }
         };
+        self.prepared_keep_pages = Some(writer_keep_pages(&doc, config)?);
+        if config
+            .getattr("only_parse_generate_pdf")?
+            .extract::<bool>()?
+        {
+            // finish_part writes the parsed document as it is.
+            self.state = Some(PipelineSessionState::Parser(doc));
+            return Ok(());
+        }
 
-        let mut writer_cfg: crate::writer::WriteConfig =
-            serde_json::from_str(writer_config_json)
-                .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        writer_cfg.keep_pages = writer_keep_pages(&doc, config)?;
-        let writer_assets: Vec<crate::writer::AssetSpec> = serde_json::from_str(writer_assets_json)
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        let shared_context = run_context.shared_context.clone_ref(py);
-        let font_mapper = run_context.font_mapper.clone_ref(py);
-        let dispatcher_a = run_context.dispatcher_a.clone_ref(py);
-        let dispatcher_b = run_context.dispatcher_b.clone_ref(py);
-        drop(run_context);
-        let mapper = font_mapper
+        let mapper = handles
+            .font_mapper
             .bind(py)
             .extract::<PyRef<'_, crate::font_mapper::FontMapperHandle>>()?;
         let mapper = crate::font_mapper::FontMapperHandle::from_shared(std::sync::Arc::clone(
@@ -434,24 +589,6 @@ impl PipelineSession {
                 .map(Bound::unbind)
         };
         let debug = config.getattr("debug")?.extract::<bool>()?;
-        if config
-            .getattr("only_parse_generate_pdf")?
-            .extract::<bool>()?
-        {
-            let mut writer_doc = parser_into_writer(doc);
-            let result = write_part(
-                py,
-                &mut writer_doc,
-                writer_cfg,
-                writer_assets,
-                &mapper,
-                executor("writer")?,
-                flag,
-                monitor,
-            );
-            self.state = Some(PipelineSessionState::Writer(writer_doc));
-            return result;
-        }
 
         let ocr_mode = crate::scan_detection::extract_ocr_mode(config)?;
         let skip_scanned_detection = config
@@ -466,7 +603,6 @@ impl PipelineSession {
             .extract::<bool>()?;
         stages["styles"]["config_fields"]["remove_non_formula_lines"] =
             remove_non_formula_lines.into();
-        writer_cfg.ocr_workaround = ocr_workaround;
 
         let layout_doc = if should_run_scan {
             let scan_doc = parser_into_scan_detection(doc);
@@ -474,7 +610,7 @@ impl PipelineSession {
                 py,
                 scan_doc,
                 config,
-                shared_context.bind(py),
+                handles.shared_context.bind(py),
                 executor("scan")?,
                 flag.clone(),
                 monitor.clone_ref(py),
@@ -579,6 +715,87 @@ impl PipelineSession {
         if capture_stages {
             capture_ir(&sf_doc, &capture_paths, "styles")?;
         }
+        self.state = Some(PipelineSessionState::StylesAndFormulas(sf_doc));
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_stages(
+        &mut self,
+        py: Python<'_>,
+        handles: &RunHandles,
+        config: &Bound<'_, PyAny>,
+        executors: &Bound<'_, PyDict>,
+        stage_config_json: &str,
+        paths_json: &str,
+        writer_config_json: &str,
+        writer_assets_json: &str,
+        flag: CancelFlag,
+        monitor: Py<PyAny>,
+        capture_stages: bool,
+        capture_paths_json: &str,
+    ) -> PyResult<(Option<String>, Option<String>, Option<String>)> {
+        let capture_paths = part_capture_paths(capture_stages, capture_paths_json)?;
+        #[cfg(not(feature = "stage-capture"))]
+        let _ = &capture_paths;
+        let stages: serde_json::Value = serde_json::from_str(stage_config_json)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let paths: serde_json::Value = serde_json::from_str(paths_json)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let keep_pages = self
+            .prepared_keep_pages
+            .take()
+            .ok_or_else(|| PyRuntimeError::new_err("finish_part expects a prepared part"))?;
+        let mut writer_cfg: crate::writer::WriteConfig =
+            serde_json::from_str(writer_config_json)
+                .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        writer_cfg.keep_pages = keep_pages;
+        let writer_assets: Vec<crate::writer::AssetSpec> = serde_json::from_str(writer_assets_json)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let mapper = handles
+            .font_mapper
+            .bind(py)
+            .extract::<PyRef<'_, crate::font_mapper::FontMapperHandle>>()?;
+        let mapper = crate::font_mapper::FontMapperHandle::from_shared(std::sync::Arc::clone(
+            &mapper.mapper,
+        ));
+        let executor = |name: &str| -> PyResult<Py<PyAny>> {
+            executors
+                .get_item(name)?
+                .ok_or_else(|| PyValueError::new_err(format!("missing {name} callback executor")))
+                .map(Bound::unbind)
+        };
+        let debug = config.getattr("debug")?.extract::<bool>()?;
+
+        let sf_doc = match self.take_state()? {
+            PipelineSessionState::StylesAndFormulas(doc) => doc,
+            PipelineSessionState::Parser(doc)
+                if config
+                    .getattr("only_parse_generate_pdf")?
+                    .extract::<bool>()? =>
+            {
+                let mut writer_doc = parser_into_writer(doc);
+                let result = write_part(
+                    py,
+                    &mut writer_doc,
+                    writer_cfg,
+                    writer_assets,
+                    &mapper,
+                    executor("writer")?,
+                    flag,
+                    monitor,
+                );
+                self.state = Some(PipelineSessionState::Writer(writer_doc));
+                return result;
+            }
+            other => {
+                self.state = Some(other);
+                return Err(PyRuntimeError::new_err(
+                    "finish_part expects a part prepared by prepare_part",
+                ));
+            }
+        };
+        let ocr_workaround = part_ocr_workaround(config)?;
 
         // The 0.6.4 probe happens after styles and before term extraction. Keep
         // it as a Python callback so caller supplied translator objects retain
@@ -597,7 +814,7 @@ impl PipelineSession {
                 py,
                 &sf_doc,
                 config,
-                shared_context.bind(py),
+                handles.shared_context.bind(py),
                 term_executor,
                 term_service,
                 flag.clone(),
@@ -614,7 +831,8 @@ impl PipelineSession {
         let typesetting_flag = flag.clone();
 
         let ts_doc = if !skip_translation {
-            let translation_mapper = font_mapper
+            let translation_mapper = handles
+                .font_mapper
                 .bind(py)
                 .extract::<PyRef<'_, crate::font_mapper::FontMapperHandle>>()?;
             let translation_service = executors
@@ -627,10 +845,10 @@ impl PipelineSession {
                     py,
                     sf_doc,
                     config,
-                    shared_context.bind(py),
+                    handles.shared_context.bind(py),
                     &translation_mapper,
-                    dispatcher_a.clone_ref(py),
-                    dispatcher_b.clone_ref(py),
+                    handles.dispatcher_a.clone_ref(py),
+                    handles.dispatcher_b.clone_ref(py),
                     translation_service.clone_ref(py),
                     flag.clone(),
                     monitor.clone_ref(py),
@@ -641,9 +859,9 @@ impl PipelineSession {
                     py,
                     sf_doc,
                     config,
-                    shared_context.bind(py),
+                    handles.shared_context.bind(py),
                     &translation_mapper,
-                    dispatcher_a.clone_ref(py),
+                    handles.dispatcher_a.clone_ref(py),
                     translation_service,
                     flag.clone(),
                     monitor.clone_ref(py),
@@ -1735,6 +1953,7 @@ pub(crate) fn transfer_document(
     }
     Ok(PipelineSession {
         state: Some(PipelineSessionState::StylesAndFormulas(document)),
+        prepared_keep_pages: None,
         page_count: total,
         diagnostics: babeldoc_parser_core::ParserDiagnostics::default(),
     })
