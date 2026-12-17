@@ -65,7 +65,12 @@ impl<'a> Index<'a> {
                 |t| t.as_name().ok() == Some(b"Pages"),
             );
             if pages {
-                let count = d.get(b"Count").ok().and_then(numeric).unwrap_or(0.) as i64;
+                let count = d
+                    .get(b"Count")
+                    .ok()
+                    .and_then(|o| resolve(pdf, o).ok())
+                    .and_then(numeric)
+                    .unwrap_or(0.) as i64;
                 self.translated(0, rank(count), Action::Branch(kid));
                 self.prefix = self.prefix.wrapping_add(count as u64);
             } else {

@@ -100,7 +100,7 @@ pub(super) fn load_selected(
     pages: Option<&[usize]>,
 ) -> lopdf::Result<()> {
     let mut newly_loaded = Vec::new();
-    // Page enumeration needs only the catalog, page dictionaries and Kids.
+    // Page enumeration needs only the catalog, page dictionaries, Kids and Count.
     let root = reader.document.trailer.get(b"Root")?.as_reference()?;
     lopdf::resource::optional(reader.load_object_with_new_ids(root, &mut newly_loaded))?;
     let tree = reader.document.catalog()?.get(b"Pages")?.clone();
@@ -121,6 +121,9 @@ pub(super) fn load_selected(
             Object::Dictionary(d) => {
                 if let Ok(kids) = d.get(b"Kids") {
                     stack.push(kids.clone());
+                }
+                if let Ok(count @ Object::Reference(_)) = d.get(b"Count") {
+                    stack.push(count.clone());
                 }
             }
             _ => {}
@@ -197,7 +200,13 @@ pub(super) fn load_selected(
 pub(super) fn page_ids(pdf: &Pdf) -> Result<Vec<(u32, ObjectId)>> {
     let root = pdf.catalog()?.get(b"Pages")?;
     let root_dict = dict(pdf, root)?;
-    let count = root_dict.get(b"Count").ok().and_then(numeric).unwrap_or(0.) as i64;
+    // /Count may be an indirect object (Antenna House writes it that way).
+    let count = root_dict
+        .get(b"Count")
+        .ok()
+        .and_then(|o| resolve(pdf, o).ok())
+        .and_then(numeric)
+        .unwrap_or(0.) as i64;
     let size = pdf
         .trailer
         .get(b"Size")
