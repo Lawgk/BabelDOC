@@ -1,14 +1,18 @@
 //! Immutable, local amplification limits. No counters or ambient policy state.
 use crate::{Error, Result};
 
-pub const POLICY_VERSION: u32 = 5;
-pub const MAX_DECODED_STREAM_BYTES: usize = 64 * 1024 * 1024;
-pub const MAX_ROOT_DECODED_BYTES: usize = 256 * 1024 * 1024;
+pub const POLICY_VERSION: u32 = 6;
+// Real papers carry Form XObjects and page content streams of 80-256 MiB
+// decoded (figures drawn as vectors). Every root must also fit its largest
+// stream, so the root budget stays above the per-stream one.
+pub const MAX_DECODED_STREAM_BYTES: usize = 512 * 1024 * 1024;
+pub const MAX_ROOT_DECODED_BYTES: usize = 1024 * 1024 * 1024;
 pub const MAX_FILTER_LAYERS: usize = 16;
 pub const MAX_PREDICTOR_ROW_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_BROTLI_WINDOW_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_UNICODE_MAPPING_BYTES: usize = 256;
-pub const MAX_REFERENCE_EXPANSION_AMPLIFICATION: usize = 16;
+// Real documents reuse Form XObjects up to ~64x per distinct program.
+pub const MAX_REFERENCE_EXPANSION_AMPLIFICATION: usize = 256;
 pub const MAX_REFERENCE_EXPANSION_DEPTH: usize = 128;
 pub const MAX_FORM_EXPANSION_DEPTH: usize = 64;
 pub const DISABLED_WARNING: &str = "Parser resource limits are disabled. Malicious PDFs may cause excessive memory or CPU use; isolate this parse with external process limits.";
