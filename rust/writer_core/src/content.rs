@@ -90,10 +90,22 @@ pub struct BuildCounts {
     pub inline_images: usize,
 }
 #[derive(Clone, Debug)]
+pub struct OverlayFormOutput {
+    pub overlay_xobj_id: XobjId,
+    pub source_xobj_id: XobjId,
+    pub source_xref_id: XrefId,
+    pub call_name: String,
+    pub bbox: BoundingBox,
+    pub stream: Vec<u8>,
+    pub used_extgstates: BTreeSet<String>,
+    pub used_shadings: BTreeSet<String>,
+}
+#[derive(Clone, Debug)]
 pub struct PageOutput {
     pub page_number: PageNumber,
     pub stream: Vec<u8>,
     pub forms: Vec<FormOutput>,
+    pub overlay_forms: Vec<OverlayFormOutput>,
     pub counts: BuildCounts,
     pub used_extgstates: BTreeSet<String>,
     pub used_shadings: BTreeSet<String>,
@@ -106,6 +118,7 @@ impl Default for PageOutput {
             page_number: PageNumber(0),
             stream: Vec::new(),
             forms: Vec::new(),
+            overlay_forms: Vec::new(),
             counts: BuildCounts::default(),
             used_extgstates: BTreeSet::new(),
             used_shadings: BTreeSet::new(),
@@ -239,6 +252,7 @@ struct CharacterRef<'a> {
     vertical: bool,
     is_debug_overlay: bool,
     override_graphic_state: Option<&'static str>,
+    promote_to_foreground: bool,
     payload: CharacterPayloadRef<'a>,
 }
 
@@ -259,16 +273,19 @@ struct RectRef {
 }
 
 struct CurveRef<'a> {
+    bounding_box: BoundingBox,
     graphic_state: GraphicStateId,
     clip: Option<ClipId>,
     scope: RenderScope,
     render_order: RenderOrder,
+    promote_to_foreground: bool,
     ctm: CtmId,
     relocation_transform: Option<&'a [f64; 6]>,
     kind: &'a CurveKind,
 }
 
 struct FormRef<'a> {
+    bounding_box: BoundingBox,
     graphic_state: GraphicStateId,
     clip: Option<ClipId>,
     text_clip: Option<&'a TextClip>,
@@ -276,6 +293,7 @@ struct FormRef<'a> {
     payload: &'a FormPayload,
     scope: RenderScope,
     render_order: RenderOrder,
+    promote_to_foreground: bool,
     relocation_transform: Option<&'a [f64; 6]>,
 }
 
@@ -317,6 +335,7 @@ struct Ordered<'a> {
     layer: u8,
     sub: i64,
     scope: RenderScope,
+    promote_to_foreground: bool,
     unit: Unit<'a>,
 }
 const LAST: i64 = 9_999_999_999_999_999;
@@ -1226,12 +1245,12 @@ fn is_replaced_background_ocr(para: &WriterParagraph) -> bool {
         )
 }
 
-fn aggregate_bg_rgb(
-    entries: &[(usize, BoundingBox, RenderScope, Option<[u8; 3]>)],
+fn aggregate_bg_rgb_entries(
+    entries: &[(usize, BoundingBox, Option<[u8; 3]>)],
 ) -> Option<[u8; 3]> {
     let samples: Vec<([u8; 3], f64)> = entries
         .iter()
-        .filter_map(|(_, bbox, _, rgb)| {
+        .filter_map(|(_, bbox, rgb)| {
             rgb.map(|c| {
                 let w = (bbox.x2 - bbox.x).max(0.0);
                 let h = (bbox.y2 - bbox.y).max(0.0);
@@ -1308,6 +1327,7 @@ fn writer_render_page<'a>(page: &'a WriterIrPage, o: &BuildOptions) -> Result<Re
             vertical: *ch.vertical(),
             is_debug_overlay: *ch.is_debug_overlay(),
             override_graphic_state: None,
+            promote_to_foreground: false,
             payload: CharacterPayloadRef::from_writer(ch.payload()),
         });
     }
@@ -1315,6 +1335,7 @@ fn writer_render_page<'a>(page: &'a WriterIrPage, o: &BuildOptions) -> Result<Re
         .forms()
         .iter()
         .map(|f| FormRef {
+            bounding_box: *f.bounding_box(),
             graphic_state: *f.graphic_state(),
             clip: *f.clip(),
             text_clip: f.text_clip().as_ref(),
@@ -1322,6 +1343,7 @@ fn writer_render_page<'a>(page: &'a WriterIrPage, o: &BuildOptions) -> Result<Re
             payload: f.payload(),
             scope: f.scope().clone(),
             render_order: f.render_order().clone(),
+            promote_to_foreground: matches!(f.render_order(), RenderOrder::OcrForeground { .. }),
             relocation_transform: f.relocation_transform().as_ref(),
         })
         .collect::<Vec<_>>();
@@ -1329,17 +1351,19 @@ fn writer_render_page<'a>(page: &'a WriterIrPage, o: &BuildOptions) -> Result<Re
         .curves()
         .iter()
         .map(|c| CurveRef {
+            bounding_box: *c.bounding_box(),
             graphic_state: *c.graphic_state(),
             clip: *c.clip(),
             scope: c.scope().clone(),
             render_order: c.render_order().clone(),
+            promote_to_foreground: matches!(c.render_order(), RenderOrder::OcrForeground { .. }),
             ctm: *c.ctm(),
             relocation_transform: c.relocation_transform().as_ref(),
             kind: c.kind(),
         })
         .collect::<Vec<_>>();
 
-    type ReplacedMaskEntry = (usize, BoundingBox, RenderScope, Option<[u8; 3]>);
+    type ReplacedMaskEntry = (usize, BoundingBox, Option<[u8; 3]>);
     let mut layout_groups: BTreeMap<u32, (usize, Vec<ReplacedMaskEntry>)> = BTreeMap::new();
     let mut unscoped_replaced: Vec<ReplacedMaskEntry> = Vec::new();
 
@@ -1351,21 +1375,14 @@ fn writer_render_page<'a>(page: &'a WriterIrPage, o: &BuildOptions) -> Result<Re
                 entry.0 += 1;
                 if replaced_bg_ocr {
                     if let Some(b) = replaced_mask_bbox(para) {
-                        entry
-                            .1
-                            .push((para_idx, b, para.scope().clone(), *para.bg_rgb()));
+                        entry.1.push((para_idx, b, *para.bg_rgb()));
                     }
                 }
             }
             ParagraphOrigin::ContentFilterHint { .. } => {
                 if replaced_bg_ocr {
                     if let Some(b) = replaced_mask_bbox(para) {
-                        unscoped_replaced.push((
-                            para_idx,
-                            b,
-                            para.scope().clone(),
-                            *para.bg_rgb(),
-                        ));
+                        unscoped_replaced.push((para_idx, b, *para.bg_rgb()));
                     }
                 }
             }
@@ -1385,27 +1402,32 @@ fn writer_render_page<'a>(page: &'a WriterIrPage, o: &BuildOptions) -> Result<Re
             .find(|l| l.id().0 == raw_layout_id);
         if let Some(layout) = layout.filter(|_| replaced.len() == total_in_layout) {
             let mut union = *layout.bounding_box();
-            for (_, b, _, _) in &replaced {
+            for (_, b, _) in &replaced {
                 union = union_bbox(union, *b);
             }
-            let effective_rgb = aggregate_bg_rgb(&replaced);
+            let effective_rgb = aggregate_bg_rgb_entries(&replaced);
             let use_white = effective_rgb.is_some_and(is_dark_mask_bg);
-            for (para_idx, _, _, _) in &replaced {
+            for (para_idx, _, _) in &replaced {
                 para_white_fg[*para_idx] = use_white;
             }
             push_ocr_mask(
                 &mut rectangles,
                 union,
                 effective_rgb,
-                replaced[0].2.clone(),
+                RenderScope::PageMainStream,
             );
         } else {
             partial_masks.extend(replaced);
         }
     }
-    for (para_idx, b, scope, effective_rgb) in partial_masks.into_iter().chain(unscoped_replaced) {
+    for (para_idx, b, effective_rgb) in partial_masks.into_iter().chain(unscoped_replaced) {
         para_white_fg[para_idx] = effective_rgb.is_some_and(is_dark_mask_bg);
-        push_ocr_mask(&mut rectangles, b, effective_rgb, scope);
+        push_ocr_mask(
+            &mut rectangles,
+            b,
+            effective_rgb,
+            RenderScope::PageMainStream,
+        );
     }
 
     for (para_idx, para) in page.paragraphs().iter().enumerate() {
@@ -1430,6 +1452,7 @@ fn writer_render_page<'a>(page: &'a WriterIrPage, o: &BuildOptions) -> Result<Re
                         vertical: *value.vertical(),
                         is_debug_overlay: *value.is_debug_overlay(),
                         override_graphic_state: fg_override,
+                        promote_to_foreground: replaced_bg_ocr,
                         payload: CharacterPayloadRef::from_writer(value.payload()),
                     });
                 }
@@ -1449,11 +1472,13 @@ fn writer_render_page<'a>(page: &'a WriterIrPage, o: &BuildOptions) -> Result<Re
                             vertical: *ch.vertical(),
                             is_debug_overlay: *ch.is_debug_overlay(),
                             override_graphic_state: formula_override,
+                            promote_to_foreground: replaced_bg_ocr,
                             payload: CharacterPayloadRef::from_styles_and_formulas(ch.payload()),
                         });
                     }
                     for f in &formula.forms {
                         forms.push(FormRef {
+                            bounding_box: *f.bounding_box(),
                             graphic_state: *f.graphic_state(),
                             clip: *f.clip(),
                             text_clip: f.text_clip().as_ref(),
@@ -1465,11 +1490,13 @@ fn writer_render_page<'a>(page: &'a WriterIrPage, o: &BuildOptions) -> Result<Re
                             } else {
                                 f.render_order().clone()
                             },
+                            promote_to_foreground: replaced_bg_ocr,
                             relocation_transform: None,
                         });
                     }
                     for c in &formula.curves {
                         curves.push(CurveRef {
+                            bounding_box: *c.bounding_box(),
                             graphic_state: *c.graphic_state(),
                             clip: *c.clip(),
                             scope: c.scope().clone(),
@@ -1478,6 +1505,7 @@ fn writer_render_page<'a>(page: &'a WriterIrPage, o: &BuildOptions) -> Result<Re
                             } else {
                                 c.render_order().clone()
                             },
+                            promote_to_foreground: replaced_bg_ocr,
                             ctm: *c.ctm(),
                             relocation_transform: None,
                             kind: c.kind(),
@@ -1497,6 +1525,7 @@ fn writer_render_page<'a>(page: &'a WriterIrPage, o: &BuildOptions) -> Result<Re
                     vertical: *ch.vertical(),
                     is_debug_overlay: *ch.is_debug_overlay(),
                     override_graphic_state: None,
+                    promote_to_foreground: false,
                     payload: CharacterPayloadRef::from_writer(ch.payload()),
                 });
             }
@@ -1561,6 +1590,7 @@ fn scan_render_page<'a>(page: &'a ScanDetectionIrPage) -> RenderPage<'a> {
             vertical: *ch.vertical(),
             is_debug_overlay: *ch.is_debug_overlay(),
             override_graphic_state: None,
+            promote_to_foreground: false,
             payload: CharacterPayloadRef::from_scan(ch.payload()),
         })
         .collect();
@@ -1568,6 +1598,7 @@ fn scan_render_page<'a>(page: &'a ScanDetectionIrPage) -> RenderPage<'a> {
         .forms()
         .iter()
         .map(|f| FormRef {
+            bounding_box: *f.bounding_box(),
             graphic_state: *f.graphic_state(),
             clip: *f.clip(),
             text_clip: f.text_clip().as_ref(),
@@ -1575,6 +1606,7 @@ fn scan_render_page<'a>(page: &'a ScanDetectionIrPage) -> RenderPage<'a> {
             payload: f.payload(),
             scope: f.scope().clone(),
             render_order: f.render_order().clone(),
+            promote_to_foreground: false,
             relocation_transform: None,
         })
         .collect();
@@ -1582,10 +1614,12 @@ fn scan_render_page<'a>(page: &'a ScanDetectionIrPage) -> RenderPage<'a> {
         .curves()
         .iter()
         .map(|c| CurveRef {
+            bounding_box: *c.bounding_box(),
             graphic_state: *c.graphic_state(),
             clip: *c.clip(),
             scope: c.scope().clone(),
             render_order: c.render_order().clone(),
+            promote_to_foreground: false,
             ctm: *c.ctm(),
             relocation_transform: None,
             kind: c.kind(),
@@ -1630,6 +1664,7 @@ fn layout_parser_render_page<'a>(
             vertical: *ch.vertical(),
             is_debug_overlay: *ch.is_debug_overlay(),
             override_graphic_state: None,
+            promote_to_foreground: false,
             payload: CharacterPayloadRef::from_layout_parser(ch.payload()),
         })
         .collect();
@@ -1637,6 +1672,7 @@ fn layout_parser_render_page<'a>(
         .forms()
         .iter()
         .map(|f| FormRef {
+            bounding_box: *f.bounding_box(),
             graphic_state: *f.graphic_state(),
             clip: *f.clip(),
             text_clip: f.text_clip().as_ref(),
@@ -1644,6 +1680,7 @@ fn layout_parser_render_page<'a>(
             payload: f.payload(),
             scope: f.scope().clone(),
             render_order: f.render_order().clone(),
+            promote_to_foreground: false,
             relocation_transform: None,
         })
         .collect();
@@ -1651,10 +1688,12 @@ fn layout_parser_render_page<'a>(
         .curves()
         .iter()
         .map(|c| CurveRef {
+            bounding_box: *c.bounding_box(),
             graphic_state: *c.graphic_state(),
             clip: *c.clip(),
             scope: c.scope().clone(),
             render_order: c.render_order().clone(),
+            promote_to_foreground: false,
             ctm: *c.ctm(),
             relocation_transform: None,
             kind: c.kind(),
@@ -1694,6 +1733,7 @@ fn paragraph_finder_render_page<'a>(page: &'a ParagraphFinderIrPage) -> RenderPa
             vertical: *ch.vertical(),
             is_debug_overlay: *ch.is_debug_overlay(),
             override_graphic_state: None,
+            promote_to_foreground: false,
             payload: CharacterPayloadRef::from_paragraph_finder(ch.payload()),
         })
         .collect::<Vec<_>>();
@@ -1708,6 +1748,7 @@ fn paragraph_finder_render_page<'a>(page: &'a ParagraphFinderIrPage) -> RenderPa
                     vertical: *ch.vertical(),
                     is_debug_overlay: *ch.is_debug_overlay(),
                     override_graphic_state: None,
+                    promote_to_foreground: false,
                     payload: CharacterPayloadRef::from_paragraph_finder(ch.payload()),
                 });
             }
@@ -1717,6 +1758,7 @@ fn paragraph_finder_render_page<'a>(page: &'a ParagraphFinderIrPage) -> RenderPa
         .forms()
         .iter()
         .map(|f| FormRef {
+            bounding_box: *f.bounding_box(),
             graphic_state: *f.graphic_state(),
             clip: *f.clip(),
             text_clip: f.text_clip().as_ref(),
@@ -1724,6 +1766,7 @@ fn paragraph_finder_render_page<'a>(page: &'a ParagraphFinderIrPage) -> RenderPa
             payload: f.payload(),
             scope: f.scope().clone(),
             render_order: f.render_order().clone(),
+            promote_to_foreground: false,
             relocation_transform: None,
         })
         .collect();
@@ -1731,10 +1774,12 @@ fn paragraph_finder_render_page<'a>(page: &'a ParagraphFinderIrPage) -> RenderPa
         .curves()
         .iter()
         .map(|c| CurveRef {
+            bounding_box: *c.bounding_box(),
             graphic_state: *c.graphic_state(),
             clip: *c.clip(),
             scope: c.scope().clone(),
             render_order: c.render_order().clone(),
+            promote_to_foreground: false,
             ctm: *c.ctm(),
             relocation_transform: None,
             kind: c.kind(),
@@ -1770,11 +1815,13 @@ fn units<'a>(page: RenderPage<'a>, o: &BuildOptions) -> Vec<Ordered<'a>> {
             let (order, sub) = unpack_render_order(&c.render_order);
             let scope = c.payload.scope();
             let layer = if order == LAST { 1 } else { 0 };
+            let promote_to_foreground = c.promote_to_foreground;
             units.push(Ordered {
                 order,
                 layer,
                 sub,
                 scope,
+                promote_to_foreground,
                 unit: Unit::Character(c),
             });
         }
@@ -1783,11 +1830,13 @@ fn units<'a>(page: RenderPage<'a>, o: &BuildOptions) -> Vec<Ordered<'a>> {
         for (i, f) in page.forms.into_iter().enumerate() {
             let (order, _) = unpack_render_order(&f.render_order);
             let layer = if order == LAST { 1 } else { 0 };
+            let promote_to_foreground = f.promote_to_foreground;
             units.push(Ordered {
                 order,
                 layer,
                 sub: i as i64,
                 scope: f.scope.clone(),
+                promote_to_foreground,
                 unit: Unit::Form(f),
             });
         }
@@ -1804,6 +1853,7 @@ fn units<'a>(page: RenderPage<'a>, o: &BuildOptions) -> Vec<Ordered<'a>> {
             layer,
             sub: i as i64,
             scope: r.scope.clone(),
+            promote_to_foreground: false,
             unit: Unit::Rectangle(r),
         });
     }
@@ -1819,11 +1869,13 @@ fn units<'a>(page: RenderPage<'a>, o: &BuildOptions) -> Vec<Ordered<'a>> {
             if draw {
                 let (order, _) = unpack_render_order(&c.render_order);
                 let layer = if order == LAST { 1 } else { 0 };
+                let promote_to_foreground = c.promote_to_foreground;
                 units.push(Ordered {
                     order,
                     layer,
                     sub: i as i64,
                     scope: c.scope.clone(),
+                    promote_to_foreground,
                     unit: Unit::Curve(c),
                 });
             }
@@ -2249,8 +2301,10 @@ fn build_page_output_inner<'a>(
     let mut form_refs = vec![];
     let mut inv_ctm_candidates: HashMap<XobjId, [f64; 6]> = HashMap::new();
     let mut fold_eligible: HashMap<XobjId, bool> = HashMap::new();
+    let mut xref_by_xobj: HashMap<XobjId, XrefId> = HashMap::new();
     for x in &page.xobjects {
         let id = x.xobj_id;
+        xref_by_xobj.insert(id, x.xref_id);
         let local = collect_fonts(pools.fonts, x.fonts)?;
         all_encoding.extend(local.iter().map(|(k, f)| (k.clone(), f.encoding)));
         let mut fonts = page_fonts.clone();
@@ -2320,13 +2374,170 @@ fn build_page_output_inner<'a>(
 
     let mut xobj_callers: HashMap<XobjId, (Option<XobjId>, String)> = HashMap::new();
     let mut scope_used_names: HashMap<Option<XobjId>, HashSet<String>> = HashMap::new();
+    let norm_crop = BoundingBox {
+        x: crop.x.min(crop.x2),
+        y: crop.y.min(crop.y2),
+        x2: crop.x.max(crop.x2),
+        y2: crop.y.max(crop.y2),
+    };
+    struct ActiveOverlay {
+        source_xobj_id: XobjId,
+        emitter: StreamEmitter,
+        bbox: BoundingBox,
+    }
+    let mut active_overlay: Option<ActiveOverlay> = None;
+    let mut overlay_forms: Vec<OverlayFormOutput> = Vec::new();
+    let mut next_overlay_xobj_id = form_refs
+        .iter()
+        .map(|(id, _, _)| id.0)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    let mut next_overlay_name_seq = 0usize;
+    let expand_overlay_bbox = |dst: &mut BoundingBox, b: BoundingBox| {
+        if b.x.is_finite() && b.y.is_finite() && b.x2.is_finite() && b.y2.is_finite() {
+            dst.x = dst.x.min(b.x.min(b.x2));
+            dst.y = dst.y.min(b.y.min(b.y2));
+            dst.x2 = dst.x2.max(b.x.max(b.x2));
+            dst.y2 = dst.y2.max(b.y.max(b.y2));
+        }
+    };
+    let flush_overlay = |slot: &mut Option<ActiveOverlay>,
+                         main: &mut StreamEmitter,
+                         overlay_forms: &mut Vec<OverlayFormOutput>,
+                         scope_used_names: &mut HashMap<Option<XobjId>, HashSet<String>>,
+                         next_overlay_xobj_id: &mut u32,
+                         next_overlay_name_seq: &mut usize| {
+        let Some(mut ov) = slot.take() else {
+            return;
+        };
+        ov.emitter.close_group();
+        if ov.emitter.stream.is_empty() {
+            return;
+        }
+        let used = scope_used_names.entry(None).or_default();
+        let call_name = loop {
+            let cand = format!("__babeldoc_ocr_fg_{}", *next_overlay_name_seq);
+            *next_overlay_name_seq += 1;
+            if used.insert(cand.clone()) {
+                break cand;
+            }
+        };
+        let overlay_xobj_id = XobjId(*next_overlay_xobj_id);
+        *next_overlay_xobj_id = next_overlay_xobj_id.saturating_add(1);
+        main.close_group();
+        main.stream.extend_from_slice(b"q /");
+        let name_start = main.stream.len();
+        append_pdf_name_body(&mut main.stream, &call_name);
+        let name_end = main.stream.len();
+        main.stream.extend_from_slice(b" Do Q\n");
+        main.do_sites.push(DoCallSite {
+            target_xobj_id: overlay_xobj_id,
+            name_start,
+            name_end,
+        });
+        const PAD: f64 = 16.0;
+        let bbox = BoundingBox {
+            x: ov.bbox.x - PAD,
+            y: ov.bbox.y - PAD,
+            x2: ov.bbox.x2 + PAD,
+            y2: ov.bbox.y2 + PAD,
+        };
+        let source_xref_id = xref_by_xobj
+            .get(&ov.source_xobj_id)
+            .copied()
+            .unwrap_or(XrefId(0));
+        overlay_forms.push(OverlayFormOutput {
+            overlay_xobj_id,
+            source_xobj_id: ov.source_xobj_id,
+            source_xref_id,
+            call_name,
+            bbox,
+            stream: ov.emitter.stream,
+            used_extgstates: ov.emitter.res.extgstates,
+            used_shadings: ov.emitter.res.shadings,
+        });
+    };
 
     for u in unit_list {
         counts.units += 1;
+        let promoted_form = if u.promote_to_foreground {
+            match &u.scope {
+                RenderScope::FormXobject { xobj_id } if form_acc.contains_key(xobj_id) => {
+                    Some(*xobj_id)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(xobj_id) = promoted_form {
+            if active_overlay
+                .as_ref()
+                .is_some_and(|ov| ov.source_xobj_id != xobj_id)
+            {
+                flush_overlay(
+                    &mut active_overlay,
+                    &mut main,
+                    &mut overlay_forms,
+                    &mut scope_used_names,
+                    &mut next_overlay_xobj_id,
+                    &mut next_overlay_name_seq,
+                );
+            }
+            let ov = active_overlay.get_or_insert_with(|| ActiveOverlay {
+                source_xobj_id: xobj_id,
+                emitter: StreamEmitter::default(),
+                bbox: norm_crop,
+            });
+            match u.unit {
+                Unit::Character(c) => {
+                    expand_overlay_bbox(&mut ov.bbox, c.bounding_box);
+                    render_character(
+                        pools,
+                        &mut gs_cache,
+                        styles,
+                        &c,
+                        &u.scope,
+                        &mut ov.emitter,
+                        &page_fonts,
+                        &scoped,
+                        &all_encoding,
+                        o,
+                        false,
+                    )?;
+                }
+                Unit::Form(f) => {
+                    expand_overlay_bbox(&mut ov.bbox, f.bounding_box);
+                    if render_form(pools, &mut gs_cache, &f, &mut ov.emitter)? {
+                        counts.inline_images += 1;
+                    }
+                }
+                Unit::Rectangle(r) => {
+                    expand_overlay_bbox(&mut ov.bbox, r.bounding_box);
+                    render_rectangle(pools, &mut gs_cache, &r, &mut ov.emitter, false)?;
+                }
+                Unit::Curve(c) => {
+                    expand_overlay_bbox(&mut ov.bbox, c.bounding_box);
+                    render_curve(pools, &mut gs_cache, &c, &mut ov.emitter, None)?;
+                }
+            }
+            continue;
+        }
         let caller_xobj_id = match &u.scope {
             RenderScope::FormXobject { xobj_id } if form_acc.contains_key(xobj_id) => Some(*xobj_id),
             _ => None,
         };
+        if caller_xobj_id.is_none() {
+            flush_overlay(
+                &mut active_overlay,
+                &mut main,
+                &mut overlay_forms,
+                &mut scope_used_names,
+                &mut next_overlay_xobj_id,
+                &mut next_overlay_name_seq,
+            );
+        }
         let emitter = match caller_xobj_id {
             Some(xobj_id) => {
                 counts.form_units += 1;
@@ -2374,6 +2585,14 @@ fn build_page_output_inner<'a>(
             }
         }
     }
+    flush_overlay(
+        &mut active_overlay,
+        &mut main,
+        &mut overlay_forms,
+        &mut scope_used_names,
+        &mut next_overlay_xobj_id,
+        &mut next_overlay_name_seq,
+    );
     main.close_group();
     let mut forms: Vec<FormOutput> = form_refs
         .into_iter()
@@ -2403,6 +2622,7 @@ fn build_page_output_inner<'a>(
         page_number,
         stream: main.stream,
         forms,
+        overlay_forms,
         counts,
         used_extgstates: main.res.extgstates,
         used_shadings: main.res.shadings,

@@ -2,7 +2,7 @@ use crate::{
     AvailableFonts, FormOutput, PageOutput, Result, WriterError, rewrite_do_names,
     scan_passthrough_names_bytes_strict,
 };
-use babeldoc_ir::{PageNumber, PageObjectId, WriterIrDocument, WriterIrPage, XobjId};
+use babeldoc_ir::{PageNumber, PageObjectId, WriterIrDocument, WriterIrPage, XobjId, XrefId};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -566,6 +566,252 @@ fn clone_form_object(doc: &mut Document, clean_dict: &Dictionary) -> Result<Obje
     Ok(doc.add_object(Stream::new(new_dict, Vec::new())))
 }
 
+fn snapshot_resources_dict(doc: &Document, res_obj: &Object) -> Option<Dictionary> {
+    if matches!(res_obj, Object::Null) {
+        return None;
+    }
+    let resolved = deref(doc, res_obj).ok()?;
+    let res_dict = dict(resolved).ok()?;
+    let mut out = res_dict.clone();
+    for key in [
+        b"Font".as_slice(),
+        b"ColorSpace".as_slice(),
+        b"ExtGState".as_slice(),
+        b"Shading".as_slice(),
+        b"Pattern".as_slice(),
+        b"Properties".as_slice(),
+        b"XObject".as_slice(),
+    ] {
+        if let Ok(sub_val) = res_dict.get(key)
+            && !matches!(sub_val, Object::Null)
+            && let Ok(sub_resolved) = deref(doc, sub_val)
+            && let Ok(sub_dict) = dict(sub_resolved)
+        {
+            out.set(key, Object::Dictionary(sub_dict.clone()));
+        }
+    }
+    Some(out)
+}
+
+fn merge_subdict_child_wins(
+    merged: &mut Dictionary,
+    sources: &[Dictionary],
+    kind: &[u8],
+    filter: Option<&BTreeSet<Vec<u8>>>,
+) {
+    let mut sub = Dictionary::new();
+    for res in sources {
+        let Ok(kind_obj) = res.get(kind) else {
+            continue;
+        };
+        let Ok(src_sub) = kind_obj.as_dict() else {
+            continue;
+        };
+        for (k, v) in src_sub.iter() {
+            if matches!(v, Object::Null) {
+                continue;
+            }
+            if filter.is_some_and(|allowed| !allowed.contains(k.as_slice())) {
+                continue;
+            }
+            if sub.get(k).is_err() {
+                sub.set(k.clone(), v.clone());
+            }
+        }
+    }
+    if !sub.is_empty() {
+        merged.set(kind, Object::Dictionary(sub));
+    }
+}
+
+fn supplement_overlay_resources(
+    doc: &Document,
+    merged: &mut Dictionary,
+    names: &BTreeSet<String>,
+    candidates: &[ObjectId],
+    kind: &[u8],
+    count: &mut usize,
+) {
+    let mut sub = merged
+        .get(kind)
+        .ok()
+        .and_then(|o| o.as_dict().ok())
+        .cloned()
+        .unwrap_or_default();
+    let mut changed = false;
+    for raw_name in names {
+        let key = raw_name.as_bytes();
+        if sub.get(key).is_ok_and(|v| !matches!(v, Object::Null)) {
+            continue;
+        }
+        if let Some(value) = candidates
+            .iter()
+            .find_map(|&c| resolve_resource_entry(doc, c, kind, key).cloned())
+        {
+            sub.set(key, value);
+            *count += 1;
+            changed = true;
+        }
+    }
+    if changed {
+        merged.set(kind, Object::Dictionary(sub));
+    }
+}
+
+fn apply_overlay_forms(
+    doc: &mut Document,
+    page: ObjectId,
+    page_stream: &mut Vec<u8>,
+    page_do_sites: &mut [crate::DoCallSite],
+    output: &PageOutput,
+    work_forms: &[FormOutput],
+    form_idx_by_id: &HashMap<XobjId, usize>,
+    tracker: &mut FormWriteTracker,
+    candidates: &[ObjectId],
+    counts: &mut ApplyCounts,
+) -> Result<()> {
+    if output.overlay_forms.is_empty() {
+        return Ok(());
+    }
+    let page_res_snapshot = find_inherited_resources(doc, page)
+        .cloned()
+        .and_then(|r| snapshot_resources_dict(doc, &r));
+    let mut overlay_binds: Vec<(String, ObjectId)> = Vec::new();
+    let mut overlay_renames: Vec<(XobjId, String)> = Vec::new();
+
+    for overlay in &output.overlay_forms {
+        let mut sources: Vec<Dictionary> = Vec::new();
+        let mut visited: HashSet<XobjId> = HashSet::new();
+        let mut cur: Option<XobjId> = Some(overlay.source_xobj_id);
+        let mut first = true;
+        while let Some(xid) = cur {
+            if !visited.insert(xid) {
+                break;
+            }
+            let form_entry = form_idx_by_id.get(&xid).map(|&idx| &work_forms[idx]);
+            let xref_num = form_entry.map_or_else(
+                || if first { overlay.source_xref_id } else { XrefId(0) },
+                |f| f.xref_id,
+            );
+            first = false;
+            if xref_num.0 > 0
+                && let Ok(orig_id) = xref(doc, i64::from(xref_num.0))
+            {
+                let res_snap = tracker
+                    .clean_dicts
+                    .get(&orig_id)
+                    .and_then(|d| d.get(b"Resources").ok())
+                    .and_then(|r| snapshot_resources_dict(doc, r))
+                    .or_else(|| {
+                        doc.get_object(orig_id)
+                            .ok()
+                            .and_then(|o| dict(o).ok())
+                            .and_then(|d| d.get(b"Resources").ok())
+                            .and_then(|r| snapshot_resources_dict(doc, r))
+                    });
+                if let Some(snap) = res_snap {
+                    sources.push(snap);
+                }
+            }
+            cur = form_entry.and_then(|f| f.parent_xobj_id);
+        }
+        if let Some(ref page_res) = page_res_snapshot {
+            sources.push(page_res.clone());
+        }
+
+        let mut merged_res = Dictionary::new();
+        for kind in [
+            b"Font".as_slice(),
+            b"ColorSpace".as_slice(),
+            b"ExtGState".as_slice(),
+            b"Shading".as_slice(),
+            b"Pattern".as_slice(),
+            b"Properties".as_slice(),
+        ] {
+            merge_subdict_child_wins(&mut merged_res, &sources, kind, None);
+        }
+        let mut used_do = BTreeSet::new();
+        let filter_do = if scan_passthrough_names_bytes_strict(&overlay.stream, b"Do", &mut used_do) {
+            Some(&used_do)
+        } else {
+            None
+        };
+        merge_subdict_child_wins(&mut merged_res, &sources, b"XObject", filter_do);
+        supplement_overlay_resources(
+            doc,
+            &mut merged_res,
+            &overlay.used_extgstates,
+            candidates,
+            b"ExtGState",
+            &mut counts.gs_added,
+        );
+        supplement_overlay_resources(
+            doc,
+            &mut merged_res,
+            &overlay.used_shadings,
+            candidates,
+            b"Shading",
+            &mut counts.sh_added,
+        );
+
+        let b = overlay.bbox;
+        let mut form_dict = Dictionary::new();
+        form_dict.set("Type", "XObject");
+        form_dict.set("Subtype", "Form");
+        form_dict.set("FormType", 1);
+        form_dict.set(
+            "BBox",
+            Object::Array(vec![
+                Object::Real(b.x as f32),
+                Object::Real(b.y as f32),
+                Object::Real(b.x2 as f32),
+                Object::Real(b.y2 as f32),
+            ]),
+        );
+        if !merged_res.is_empty() {
+            form_dict.set("Resources", Object::Dictionary(merged_res));
+        }
+        let mut stream = Stream::new(form_dict, overlay.stream.clone());
+        stream.compress()?;
+        let overlay_obj_id = doc.add_object(stream);
+
+        let alias = if is_alias_compatible(
+            doc,
+            page,
+            Some(&overlay_binds),
+            &overlay.call_name,
+            overlay_obj_id,
+        ) {
+            overlay.call_name.clone()
+        } else {
+            let picked = tracker.next_alias(
+                doc,
+                page,
+                Some(&overlay_binds),
+                &overlay.call_name,
+                overlay_obj_id,
+            );
+            overlay_renames.push((overlay.overlay_xobj_id, picked.clone()));
+            picked
+        };
+        overlay_binds.push((alias, overlay_obj_id));
+    }
+
+    if !overlay_renames.is_empty() {
+        rewrite_do_names(page_stream, page_do_sites, &overlay_renames);
+    }
+    for (bind_name, overlay_obj_id) in overlay_binds {
+        set_resource(
+            doc,
+            page,
+            b"XObject",
+            bind_name.as_bytes(),
+            Object::Reference(overlay_obj_id),
+        )?;
+    }
+    Ok(())
+}
+
 /// Apply one page. The caller must invoke this in IR page order; no parallel mutation.
 ///
 /// Standalone convenience entry.
@@ -926,6 +1172,19 @@ fn apply_page_output_at(
             )?;
         }
     }
+
+    apply_overlay_forms(
+        doc,
+        page,
+        &mut page_stream,
+        &mut page_do_sites,
+        output,
+        &work_forms,
+        &form_idx_by_id,
+        tracker,
+        &candidates,
+        &mut counts,
+    )?;
 
     // Allocate before supplementing page resources, preserving failed-attempt side effects.
     let id = doc.add_object(Dictionary::new());

@@ -958,22 +958,32 @@ fn relocate_form(
     }
 }
 
-fn into_typesetting_curve(c: LocalCurve) -> TypesettingCurve {
+fn into_typesetting_curve(c: LocalCurve, is_background_ocr: bool) -> TypesettingCurve {
     let s = c.source;
+    let render_order = if is_background_ocr {
+        RenderOrder::OcrForeground { sub: i64::MAX }
+    } else {
+        s.render_order().clone()
+    };
     TypesettingCurve::new(
         c.r#box,
         *s.graphic_state(),
         *s.clip(),
         s.scope().clone(),
-        s.render_order().clone(),
+        render_order,
         *s.ctm(),
         c.relocation_transform,
         s.kind().clone(),
     )
 }
 
-fn into_typesetting_form(f: LocalForm) -> TypesettingFormInstance {
+fn into_typesetting_form(f: LocalForm, is_background_ocr: bool) -> TypesettingFormInstance {
     let s = f.source;
+    let render_order = if is_background_ocr {
+        RenderOrder::OcrForeground { sub: i64::MAX }
+    } else {
+        s.render_order().clone()
+    };
     TypesettingFormInstance::new(
         f.r#box,
         *s.graphic_state(),
@@ -982,7 +992,7 @@ fn into_typesetting_form(f: LocalForm) -> TypesettingFormInstance {
         *s.matrix(),
         s.payload().clone(),
         s.scope().clone(),
-        s.render_order().clone(),
+        render_order,
         f.relocation_transform,
     )
 }
@@ -1421,15 +1431,18 @@ impl Typesetting {
                     let mut out_curves = Vec::new();
                     let mut out_forms = Vec::new();
                     if apply {
+                        let is_background_ocr = exclude_para_idx < page.paragraphs().len()
+                            && *page.paragraphs()[exclude_para_idx].ocr_state()
+                                == babeldoc_ir::ParagraphOcrState::BackgroundOcr;
                         for mut u in placed {
                             match u.render(page.styles_mut()) {
                                 Ok((cs, curves, forms)) => {
                                     out_chars.extend(cs);
                                     for c in curves {
-                                        out_curves.push(into_typesetting_curve(c));
+                                        out_curves.push(into_typesetting_curve(c, is_background_ocr));
                                     }
                                     for f in forms {
-                                        out_forms.push(into_typesetting_form(f));
+                                        out_forms.push(into_typesetting_form(f, is_background_ocr));
                                     }
                                 }
                                 Err(_) => {
